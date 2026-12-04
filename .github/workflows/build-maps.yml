@@ -119,8 +119,9 @@ jobs:
         run: |
           mkdir -p work
           base="https://download.geofabrik.de/north-america/us"
-          curl -fL --retry 5 --retry-delay 20 -o "work/${REGION}-latest.osm.pbf" "$base/${REGION}-latest.osm.pbf"
-          curl -fL --retry 5 -o "work/${REGION}-latest.osm.pbf.md5" "$base/${REGION}-latest.osm.pbf.md5"
+          # Geofabrik occasionally refuses connections; retry any error with growing waits.
+          curl -fL --retry 8 --retry-all-errors --retry-delay 30 --connect-timeout 30 -o "work/${REGION}-latest.osm.pbf" "$base/${REGION}-latest.osm.pbf"
+          curl -fL --retry 8 --retry-all-errors --retry-delay 15 --connect-timeout 30 -o "work/${REGION}-latest.osm.pbf.md5" "$base/${REGION}-latest.osm.pbf.md5"
           (cd work && md5sum -c "${REGION}-latest.osm.pbf.md5")
           ls -l work
 
