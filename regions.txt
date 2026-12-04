@@ -1,0 +1,7 @@
+# States the monthly pipeline builds. One per line:
+#   slug | route test "lat,lon;lat,lon" (optional) | address test query (optional)
+# Slugs are the app's region list (RegionalMapDownload.kt), e.g. texas, oklahoma, new-mexico.
+# Each state adds build minutes; start small.
+# Route tests must stay short for now: the app's route search stops after 30,000 map points
+# (a ~20 mile Austin → Round Rock test fails with "Preview search limit reached").
+texas | 30.2747,-97.7404;30.2862,-97.7394 | Congress Avenue Austin

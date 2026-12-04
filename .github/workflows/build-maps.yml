@@ -1,0 +1,201 @@
+name: Build offline maps
+
+# Downloads each state's OpenStreetMap extract from Geofabrik, compiles it into a VolpeMap
+# package with the Volpe Map Compiler (read from the private Volpevision repo with a read-only
+# token), tests address search and routing, then publishes the package to the release
+# "map-<state>" in this repo and refreshes the "maps-catalog" release with catalog.json.
+#
+# Setup (once): add a repository secret VOLPEVISION_READ_TOKEN: a fine-grained token with
+# read-only "Contents" access to JustCrust82-coder/Volpevision only.
+# Security: this public repo deliberately has no pull_request trigger, so the secret is only
+# available to scheduled runs and to runs started by the repo owner.
+on:
+  schedule:
+    - cron: "23 7 2 * *"   # monthly, 2nd of the month 07:23 UTC
+  workflow_dispatch:
+    inputs:
+      regions:
+        description: 'States to build: comma-separated slugs (e.g. "texas,oklahoma"), or blank for regions.txt'
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-maps
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: regions.txt
+          sparse-checkout-cone-mode: false
+      - id: plan
+        env:
+          INPUT_REGIONS: ${{ github.event.inputs.regions }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          rows = {}
+          for line in open("regions.txt"):
+              line = line.split("#", 1)[0].strip()
+              if not line: continue
+              parts = [p.strip() for p in line.split("|")] + ["", ""]
+              rows[parts[0]] = {"region": parts[0], "route": parts[1], "address": parts[2]}
+          wanted = [r.strip().lower() for r in os.environ.get("INPUT_REGIONS", "").split(",") if r.strip()]
+          chosen = [rows.get(r, {"region": r, "route": "", "address": ""}) for r in wanted] if wanted else list(rows.values())
+          for c in chosen:
+              if not c["region"].replace("-", "").isalnum(): raise SystemExit(f"Bad region slug: {c['region']}")
+          print("matrix=" + json.dumps({"include": chosen}))
+          PY
+
+  build:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    env:
+      REGION: ${{ matrix.region }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check compiler access token
+        env:
+          TOKEN: ${{ secrets.VOLPEVISION_READ_TOKEN }}
+        run: |
+          [ -n "$TOKEN" ] || { echo "::error::Missing secret VOLPEVISION_READ_TOKEN (read-only Contents access to JustCrust82-coder/Volpevision)"; exit 1; }
+
+      - name: Get the map compiler from Volpevision
+        uses: actions/checkout@v4
+        with:
+          repository: JustCrust82-coder/Volpevision
+          token: ${{ secrets.VOLPEVISION_READ_TOKEN }}
+          ref: ${{ vars.COMPILER_REF || 'main' }}
+          path: compiler-src
+          persist-credentials: false
+          sparse-checkout: |
+            tools/map-compiler
+            app/src/main/java/com/example/crittervision
+          sparse-checkout-cone-mode: false
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
+
+      - name: Build the compiler
+        run: gradle -p compiler-src/tools/map-compiler installDist --no-daemon
+
+      - name: Download ${{ matrix.region }} from Geofabrik
+        run: |
+          mkdir -p work
+          base="https://download.geofabrik.de/north-america/us"
+          curl -fL --retry 5 --retry-delay 20 -o "work/${REGION}-latest.osm.pbf" "$base/${REGION}-latest.osm.pbf"
+          curl -fL --retry 5 -o "work/${REGION}-latest.osm.pbf.md5" "$base/${REGION}-latest.osm.pbf.md5"
+          (cd work && md5sum -c "${REGION}-latest.osm.pbf.md5")
+          ls -l work
+
+      - name: Compile, test and package
+        env:
+          ROUTE_TEST: ${{ matrix.route }}
+          ADDRESS_TEST: ${{ matrix.address }}
+        run: |
+          args=(--region "$REGION" --pbf "work/${REGION}-latest.osm.pbf" --out dist --work build-work)
+          [ -n "$ROUTE_TEST" ] && args+=(--route-test "$ROUTE_TEST")
+          [ -n "$ADDRESS_TEST" ] && args+=(--address-test "$ADDRESS_TEST")
+          rm -f "work/${REGION}-latest.osm.pbf.md5"
+          compiler-src/tools/map-compiler/build/install/map-compiler/bin/map-compiler "${args[@]}"
+          rm -rf build-work
+          ls -l dist
+
+      - name: Publish to release map-${{ matrix.region }}
+        run: |
+          tag="map-${REGION}"
+          pkg="dist/${REGION}.volpemap"
+          size=$(stat -c %s "$pkg")
+          # GitHub release assets must be under 2 GiB; larger packages are uploaded in parts.
+          limit=2000000000
+          if [ "$size" -gt "$limit" ]; then
+            split -b 1900m -d -a 2 "$pkg" "dist/${REGION}.volpemap.part"
+            rm "$pkg"
+          fi
+          python3 - "$REGION" "$GITHUB_REPOSITORY" <<'PY'
+          import json, os, sys, glob
+          region, repo = sys.argv[1], sys.argv[2]
+          meta = json.load(open(f"dist/{region}.json"))
+          parts = sorted(os.path.basename(p) for p in glob.glob(f"dist/{region}.volpemap*"))
+          base = f"https://github.com/{repo}/releases/download/map-{region}/"
+          meta["parts"] = [{"file": p, "bytes": os.path.getsize(f"dist/{p}"), "url": base + p} for p in parts]
+          json.dump(meta, open(f"dist/{region}.json", "w"), indent=2)
+          PY
+          compiler=$(git -C compiler-src rev-parse --short HEAD)
+          notes="Offline map for ${REGION}. Built $(date -u +%Y-%m-%d) from Geofabrik OpenStreetMap data (compiler ${compiler}). Map data © OpenStreetMap contributors, available under the Open Database License (ODbL) v1.0: https://opendatacommons.org/licenses/odbl/1-0/ (see LICENSE-MAP-DATA.md). Provided as is; not a certified navigation system."
+          gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --title "Map: ${REGION}" --notes "$notes" --latest=false
+          gh release edit "$tag" --notes "$notes"
+          # Remove assets from a previous build (e.g. a different number of parts), then upload.
+          for old in $(gh release view "$tag" --json assets --jq '.assets[].name'); do gh release delete-asset "$tag" "$old" -y; done
+          cp LICENSE.md dist/LICENSE-MAP-DATA.md
+          gh release upload "$tag" dist/"${REGION}".volpemap* "dist/${REGION}.json" dist/LICENSE-MAP-DATA.md --clobber
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: catalog-${{ matrix.region }}
+          path: dist/${{ matrix.region }}.json
+          retention-days: 3
+
+  catalog:
+    needs: build
+    if: always() && needs.build.result != 'cancelled'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: LICENSE.md
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: catalog-*
+          path: new
+          merge-multiple: true
+      - name: Merge into catalog.json
+        run: |
+          gh release view maps-catalog -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create maps-catalog -R "$GITHUB_REPOSITORY" --title "Map catalog" --notes "Index of offline map packages for Volpe Vision." --latest=false
+          gh release download maps-catalog -R "$GITHUB_REPOSITORY" -p catalog.json -D old || true
+          python3 - <<'PY'
+          import json, glob, os, datetime
+          catalog = {"format": 1, "regions": {}}
+          if os.path.exists("old/catalog.json"):
+              catalog = json.load(open("old/catalog.json"))
+          for f in glob.glob("new/*.json"):
+              meta = json.load(open(f))
+              catalog["regions"][meta["region"]] = meta
+          catalog["updated"] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+          catalog["attribution"] = "Map data © OpenStreetMap contributors, available under the Open Database License (ODbL). https://www.openstreetmap.org/copyright"
+          catalog["license"] = {"name": "ODbL-1.0", "url": "https://opendatacommons.org/licenses/odbl/1-0/", "contents": "DbCL-1.0", "file": "LICENSE-MAP-DATA.md"}
+          json.dump(catalog, open("catalog.json", "w"), indent=2, sort_keys=True)
+          print(json.dumps({k: v.get("bytes") for k, v in catalog["regions"].items()}, indent=2))
+          PY
+          cp LICENSE.md LICENSE-MAP-DATA.md
+          gh release upload maps-catalog catalog.json LICENSE-MAP-DATA.md -R "$GITHUB_REPOSITORY" --clobber
