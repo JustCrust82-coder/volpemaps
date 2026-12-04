@@ -18,6 +18,15 @@ on:
         description: 'States to build: comma-separated slugs (e.g. "texas,oklahoma"), or blank for regions.txt'
         required: false
         default: ""
+      compiler_ref:
+        description: 'Volpevision branch/commit for the compiler (blank = main)'
+        required: false
+        default: ""
+      publish:
+        description: 'Publish the packages (untick for a test build)'
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: write
@@ -46,10 +55,11 @@ jobs:
           for line in open("regions.txt"):
               line = line.split("#", 1)[0].strip()
               if not line: continue
-              parts = [p.strip() for p in line.split("|")] + ["", ""]
-              rows[parts[0]] = {"region": parts[0], "route": parts[1], "address": parts[2]}
+              parts = [p.strip() for p in line.split("|")] + ["", "", ""]
+              rows[parts[0]] = {"region": parts[0], "route": parts[1], "address": parts[2], "manual": parts[3] == "manual"}
           wanted = [r.strip().lower() for r in os.environ.get("INPUT_REGIONS", "").split(",") if r.strip()]
-          chosen = [rows.get(r, {"region": r, "route": "", "address": ""}) for r in wanted] if wanted else list(rows.values())
+          chosen = [rows.get(r, {"region": r, "route": "", "address": ""}) for r in wanted] if wanted else [r for r in rows.values() if not r["manual"]]
+          for c in chosen: c.pop("manual", None)
           for c in chosen:
               if not c["region"].replace("-", "").isalnum(): raise SystemExit(f"Bad region slug: {c['region']}")
           print("matrix=" + json.dumps({"include": chosen}))
@@ -80,7 +90,7 @@ jobs:
         with:
           repository: JustCrust82-coder/Volpevision
           token: ${{ secrets.VOLPEVISION_READ_TOKEN }}
-          ref: ${{ vars.COMPILER_REF || 'main' }}
+          ref: ${{ github.event.inputs.compiler_ref || vars.COMPILER_REF || 'main' }}
           path: compiler-src
           persist-credentials: false
           sparse-checkout: |
@@ -128,6 +138,7 @@ jobs:
           ls -l dist
 
       - name: Publish to release map-${{ matrix.region }}
+        if: github.event_name == 'schedule' || github.event.inputs.publish != 'false'
         run: |
           tag="map-${REGION}"
           pkg="dist/${REGION}.volpemap"
@@ -157,6 +168,7 @@ jobs:
           gh release upload "$tag" dist/"${REGION}".volpemap* "dist/${REGION}.json" dist/LICENSE-MAP-DATA.md --clobber
 
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'schedule' || github.event.inputs.publish != 'false'
         with:
           name: catalog-${{ matrix.region }}
           path: dist/${{ matrix.region }}.json
@@ -164,7 +176,7 @@ jobs:
 
   catalog:
     needs: build
-    if: always() && needs.build.result != 'cancelled'
+    if: always() && needs.build.result != 'cancelled' && (github.event_name == 'schedule' || github.event.inputs.publish != 'false')
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}

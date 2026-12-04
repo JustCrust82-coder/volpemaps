@@ -1,7 +1,10 @@
 # States the monthly pipeline builds. One per line:
-#   slug | route test "lat,lon;lat,lon" (optional) | address test query (optional)
+#   slug | route tests "lat,lon;lat,lon[/lat,lon;lat,lon…]" (optional) | address test query (optional) | manual (optional)
+# "manual" regions are only built when named in Run workflow, never in the monthly run.
 # Slugs are the app's region list (RegionalMapDownload.kt), e.g. texas, oklahoma, new-mexico.
 # Each state adds build minutes; start small.
-# Route tests must stay short for now: the app's route search stops after 30,000 map points
-# (a ~20 mile Austin → Round Rock test fails with "Preview search limit reached").
-texas | 30.2747,-97.7404;30.2862,-97.7394 | Congress Avenue Austin
+# Route tests: "lat,lon;lat,lon", several separated by "/". They use the app's own router.
+# Texas: Capitol → UT (short), Capitol → Round Rock (~20 mi), Austin → Dallas (~195 mi), Houston → San Antonio (~200 mi).
+texas | 30.2747,-97.7404;30.2862,-97.7394/30.2747,-97.7404;30.5083,-97.6789/30.2672,-97.7431;32.7767,-96.7970/29.7604,-95.3698;29.4241,-98.4936 | Congress Avenue Austin
+# Small, quick test region: Capitol → Lincoln Memorial, Georgetown → Union Station.
+district-of-columbia | 38.8899,-77.0091;38.8893,-77.0502/38.9097,-77.0654;38.8973,-77.0063 | Pennsylvania Avenue | manual
